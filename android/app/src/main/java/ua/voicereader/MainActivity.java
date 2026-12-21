@@ -54,7 +54,7 @@ public final class MainActivity extends Activity {
         button(root,"Налаштування синтезу мовлення",()->{try{startActivity(new Intent("com.android.settings.TTS_SETTINGS"));}catch(Exception e){startActivity(new Intent(Settings.ACTION_SETTINGS));}});
         button(root,"Налаштування батареї застосунку",()->startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.parse("package:"+getPackageName()))));
         button(root,"Економія батареї Android",()->startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)));
-        label(root,"На Poco/Xiaomi дозвольте роботу у фоні та виберіть батарею «Без обмежень». Не вимикайте службу в системному диспетчері. Після перезавантаження запустіть читання знову. Після іншого звуку читання продовжується автоматично з поточної позиції. Ручна пауза діє до натискання ▶. Медіагучність і налаштування TTS впливають на чутність.",14);
+        label(root,"На Poco/Xiaomi дозвольте роботу у фоні та виберіть батарею «Без обмежень». Не вимикайте службу в системному диспетчері. Після перезавантаження відкрийте застосунок, щоб відновити читання. Після іншого звуку читання продовжується автоматично з поточної позиції. Ручна пауза діє до натискання ▶. Медіагучність і налаштування TTS впливають на чутність.",14);
         label(root,"Приватність: застосунок приймає сповіщення офіційного Telegram/Telegram X і читає лише точні збіги зі списку. Доступу до інтернету немає. Текст повідомлень не зберігається. Аудіо готується лише тимчасово для озвучення; локально зберігаються хеші проти повторів та останній заголовок для діагностики. Системний синтезатор мовлення може використовувати онлайн-голос.",13);
         load();
         for(Switch toggle:new Switch[]{night,loudKeywords,onlyKeywords,skipLong})toggle.setOnCheckedChangeListener((button,checked)->{maxLength.setEnabled(skipLong.isChecked());voiceSettingChanged();});
@@ -93,17 +93,33 @@ public final class MainActivity extends Activity {
         boolean test=VoiceService.TEST.equals(action)||VoiceService.TEST_NORMAL.equals(action);
         save();if(!test&&!listenerAllowed()){toast("Спочатку дозвольте доступ до сповіщень");return;}
         if(!test&&new Config(this).titles().isEmpty()){toast("Додайте точні назви каналів");return;}
-        if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},7);toast("Дозвольте сповіщення та натисніть запуск ще раз");return;}
+        if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED&&!new Config(this).prefs.getBoolean("asked_notifications",false)){
+            new Config(this).prefs.edit().putBoolean("asked_notifications",true).apply();
+            pendingStart=action;requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},7);return;
+        }
+        launchReader(action); 
+    }
+    private String pendingStart;
+    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grants){
+        super.onRequestPermissionsResult(request,permissions,grants);
+        if(request==7&&pendingStart!=null){String action=pendingStart;pendingStart=null;launchReader(action);}
+    }
+    private void launchReader(String action){
+        if(!new Config(this).enabled())ReaderNotifications.seedBeforeReading();
         if(listenerAllowed()&&!ReaderNotifications.connected())ReaderNotifications.reconnect(this);
         new Config(this).prefs.edit().putBoolean("enabled",true).apply();
-        try{startForegroundService(new Intent(this,VoiceService.class).setAction(action));}catch(Exception e){new Config(this).prefs.edit().putBoolean("enabled",false).apply();toast("Не вдалося запустити службу. Перевірте дозволи Android.");}
+        try{startForegroundService(new Intent(this,VoiceService.class).setAction(action));}catch(RuntimeException e){new Config(this).error("Android не дозволив запустити службу. Відкрийте застосунок та повторіть запуск.");toast("Не вдалося запустити службу. Перевірте дозволи Android.");}
     }
     private void save(){new Config(this).prefs.edit().putString("titles",titles.getText().toString().trim()).putString("words",words.getText().toString().trim()).apply();saveVoiceSettings();}
     private void voiceSettingChanged(){if(!loadingSettings)saveVoiceSettings();}
     private void saveVoiceSettings(){new Config(this).prefs.edit().putBoolean("skip_long",skipLong.isChecked()).putInt("max_message_length",100+maxLength.getProgress()*100).putBoolean("only_keywords",onlyKeywords.isChecked()).putBoolean("loud_keywords",loudKeywords.isChecked()).putFloat("normal_volume",(10+normalVolume.getProgress())/100f).putFloat("alert_volume",(10+alertVolume.getProgress())/100f).putBoolean("night",night.isChecked()).putFloat("rate",0.75f+rate.getProgress()/100f).putFloat("pitch",0.5f+pitch.getProgress()/100f).apply();}
     private void load(){loadingSettings=true;try{Config c=new Config(this);titles.setText(c.prefs.getString("titles",""));words.setText(c.wordText());skipLong.setChecked(c.skipLong());maxLength.setProgress((c.maxMessageLength()-100)/100);maxLength.setEnabled(c.skipLong());onlyKeywords.setChecked(c.onlyKeywords());loudKeywords.setChecked(c.loudKeywords());normalVolume.setProgress(Math.round(c.normalVolume()*100)-10);alertVolume.setProgress(Math.round(c.alertVolume()*100)-10);night.setChecked(c.night());rate.setProgress(Math.round((c.rate()-0.75f)*100));pitch.setProgress(Math.round((c.pitch()-0.5f)*100));}finally{loadingSettings=false;}}
     @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==IMPORT&&result==RESULT_OK&&data!=null&&data.getData()!=null){try(InputStream input=getContentResolver().openInputStream(data.getData())){if(input==null)throw new IOException();ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] chunk=new byte[4096];int count;while((count=input.read(chunk))!=-1){out.write(chunk,0,count);if(out.size()>65536)throw new IOException();}byte[] bytes=out.toByteArray();new Config(this).importJson(new String(bytes,StandardCharsets.UTF_8));load();toast("Імпортовано. Перевірте назви каналів за сповіщеннями.");}catch(Exception e){toast("Не вдалося імпортувати. Потрібен файл налаштувань Voice Reader до 64 КБ.");}}}
-    @Override protected void onResume(){super.onResume();main.post(update);}
+    @Override protected void onResume(){super.onResume();main.removeCallbacks(update);main.post(update);
+        if(listenerAllowed()&&!ReaderNotifications.connected())ReaderNotifications.reconnect(this);
+        Config config=new Config(this);
+        if(config.enabled()&&!VoiceService.running&&listenerAllowed()&&!config.titles().isEmpty())launchReader("START");
+    }
     @Override protected void onPause(){main.removeCallbacks(update);super.onPause();}
     private SeekBar volume(LinearLayout root,String name,int min,int range){TextView value=label(root,getString(R.string.volume_percent,name,min),14);SeekBar bar=new SeekBar(this);bar.setMax(range);bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onProgressChanged(SeekBar b,int progress,boolean user){value.setText(getString(R.string.volume_percent,name,min+progress));if(user)voiceSettingChanged();}public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){}});root.addView(bar);return bar;}
     private TextView label(LinearLayout root,String text,int size){TextView v=new TextView(this);v.setText(text);v.setTextSize(size);v.setPadding(0,14,0,10);root.addView(v);return v;}
