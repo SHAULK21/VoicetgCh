@@ -13,6 +13,10 @@ import java.io.*;
 public class VoiceService extends Service {
     static final String SPEAK="ua.voicereader.SPEAK",STOP="ua.voicereader.STOP",TEST="ua.voicereader.TEST",TEST_NORMAL="ua.voicereader.TEST_NORMAL",PAUSE="ua.voicereader.PAUSE";
     static volatile boolean running=false;static volatile long startedAt=0;
+    private static VoiceService active;
+    private final ArrayDeque<String> engines=new ArrayDeque<>();
+    private int initGeneration;
+    private Runnable initTimeout;
     private TextToSpeech tts;private boolean ready=false,speaking=false,destroyed=false,synthesizing=false,playerReady=false;
     private MediaPlayer player;private File audioFile;
     private boolean focusRequested,focusHeld,focusRetryPending;private long focusRetryDelay=2000;
@@ -27,31 +31,79 @@ public class VoiceService extends Service {
     private static final String CHANNEL="reader_playback";
     static final class Speech {String title,text;boolean alert,plainPreview,testPreview;List<ReaderRules.Segment> plan;int segment;float rate,pitch;Speech(String t,String s,boolean a,boolean plain,boolean test){title=t;text=s;alert=a;plainPreview=plain;testPreview=test;}}
     @Override public void onCreate() {
-        super.onCreate();recordServiceEvent("Службу запущено");startedAt=System.currentTimeMillis();running=true;ReaderNotifications.seedBeforeReading();if(new Config(this).enabled()&&!ReaderNotifications.connected())ReaderNotifications.reconnect(this);
+        super.onCreate();recordServiceEvent("Службу запущено");startedAt=System.currentTimeMillis();
         getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(CHANNEL,"Фонове читання",NotificationManager.IMPORTANCE_LOW));
         session=new MediaSession(this,"VoiceReader");
         session.setCallback(new MediaSession.Callback(){@Override public void onPause(){pause();}@Override public void onPlay(){resumeReading();}@Override public void onStop(){stopByUser();}});
         session.setActive(true);publish();
         if(Build.VERSION.SDK_INT>=29)startForeground(1,notification(),ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);else startForeground(1,notification());
+        running=true;active=this;
+        reconnectListener.run();
         configureAudio();
         // Only our private, temporary synthesis files can remain after a process crash.
         File[] stale=getCacheDir().listFiles((dir,name)->name.startsWith("voice-reader-")&&name.endsWith(".wav"));
         if(stale!=null)for(File file:stale)file.delete();
         wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"VoiceReader:Speech");wake.setReferenceCounted(false);
-        tts=new TextToSpeech(this,status->main.post(()->{
-            if(destroyed)return;
-            ready=status==TextToSpeech.SUCCESS;
-            if(!ready){new Config(this).error("Системний синтез мовлення недоступний. Встановіть голос у налаштуваннях Android.");stopAfterVoiceFailure();return;}
+        initVoice(null);
+    }
+    private final Runnable reconnectListener=new Runnable(){
+        @Override public void run(){
+            if(destroyed||!new Config(VoiceService.this).enabled())return;
+            if(!ReaderNotifications.connected())ReaderNotifications.reconnect(VoiceService.this);
+            main.postDelayed(this,30000);
+        }
+    };
+    // All service and notification-listener callbacks run on the process main thread.
+    static boolean deliver(Intent intent){
+        VoiceService service=active;
+        if(service==null||service.destroyed||!new Config(service).enabled())return false;
+        service.acceptDelivery(intent);
+        return true;
+    }
+    private void acceptDelivery(Intent intent){
+        String delivery=intent.getStringExtra("delivery_id");
+        if(delivery==null||deliveries.add(delivery))enqueue(intent.getStringExtra("title"),intent.getStringExtra("text"));
+        else new Config(this).error("Повторну доставку того самого повідомлення пропущено.");
+    }
+    private void initVoice(String engine){
+        final int generation=++initGeneration;
+        new Config(this).error("Підключаємо український синтезатор мовлення…");
+        try {
+            tts=new TextToSpeech(this,status->main.post(()->voiceInitialized(generation,status)),engine);
+            if(engine==null){
+                String defaultEngine=tts.getDefaultEngine();
+                for(TextToSpeech.EngineInfo info:tts.getEngines())
+                    if(!info.name.equals(defaultEngine)&&!engines.contains(info.name))engines.add(info.name);
+            }
+            initTimeout=()->voiceInitialized(generation,TextToSpeech.ERROR);
+            main.postDelayed(initTimeout,15000);
+        }catch(RuntimeException failure){tryNextVoice();}
+    }
+    private void tryNextVoice(){
+        ++initGeneration;
+        if(initTimeout!=null){main.removeCallbacks(initTimeout);initTimeout=null;}
+        if(tts!=null){tts.shutdown();tts=null;}
+        if(!engines.isEmpty()){initVoice(engines.removeFirst());return;}
+        new Config(this).error("Український голос недоступний у встановлених синтезаторах. Встановіть український голос у налаштуваннях Android і натисніть «Перевірити голос».");
+        stopAfterVoiceFailure();
+    }
+    private void voiceInitialized(int generation,int status){
+        if(destroyed||generation!=initGeneration)return;
+        ++initGeneration;
+        if(initTimeout!=null){main.removeCallbacks(initTimeout);initTimeout=null;}
+        if(status!=TextToSpeech.SUCCESS){tryNextVoice();return;}
+        try{
             tts.setAudioAttributes(attributes);
-            if(!selectUkrainianVoice()){ready=false;new Config(this).error("Український голос відсутній. Відкрийте налаштування синтезу мовлення, встановіть українську мову та запустіть читання знову.");stopAfterVoiceFailure();return;}
-            tts.setOnUtteranceProgressListener(new UtteranceProgressListener(){
+            if(!selectUkrainianVoice()){tryNextVoice();return;}
+        }catch(RuntimeException failure){tryNextVoice();return;}
+        ready=true;
+        tts.setOnUtteranceProgressListener(new UtteranceProgressListener(){
                 @Override public void onStart(String id){}
                 @Override public void onDone(String id){main.post(()->prepareAudio(id));}
                 @Override public void onError(String id){main.post(()->{if(id.equals(currentId))failCurrent("Помилка синтезу українського мовлення.");});}
                 @Override public void onStop(String id,boolean interrupted){main.post(()->{if(id.equals(currentId)&&synthesizing)failCurrent("Синтезатор перервав підготовку голосу. Наступні повідомлення продовжать читатися.");});}
             });
             new Config(this).error("Читання запущено українською. Екран можна вимкнути.");drain();
-        }));
     }
     @Override public int onStartCommand(Intent intent,int flags,int startId) {
         if(intent!=null&&STOP.equals(intent.getAction())){stopByUser();return START_NOT_STICKY;}
@@ -70,9 +122,7 @@ public class VoiceService extends Service {
             enqueue("Перевірка", "Перевірка українського голосу. "+(keyword.isEmpty()?"":"Ключове слово: "+keyword+". ")+"Після запуску можна вимкнути екран.",false,true);
         }
         else if(SPEAK.equals(action)&&new Config(this).enabled()){
-            String delivery=intent.getStringExtra("delivery_id");
-            if(delivery==null||deliveries.add(delivery))enqueue(intent.getStringExtra("title"),intent.getStringExtra("text"));
-            else new Config(this).error("Повторну доставку того самого повідомлення пропущено.");
+            acceptDelivery(intent);
         }
         return START_STICKY;
     }
@@ -85,7 +135,7 @@ public class VoiceService extends Service {
         Config config=new Config(this);
         if(!testPreview&&config.tooLong(text)){config.error(config.lengthSkipReason());return;}
         List<String> matched=plainPreview?Collections.emptyList():ReaderRules.matched(text,config.words());
-        if(!plainPreview&&config.onlyKeywords()&&matched.isEmpty()){config.error("Збігів ключових фраз немає: повідомлення без звуку.");return;}
+        if(!testPreview&&!plainPreview&&config.onlyKeywords()&&matched.isEmpty()){config.error("Збігів ключових фраз немає: повідомлення без звуку.");return;}
         Speech item=new Speech(title,text,!matched.isEmpty(),plainPreview,testPreview);
         if(queue.size()>=20){queue.removeFirst();config.error("Чергу переповнено: старе сповіщення пропущено.");}
         if(item.alert)queue.addFirst(item);else queue.addLast(item);if(gate.waitingFocus()&&!focusRequested)scheduleFocusRetry(focusRetryDelay);config.error(gate.waitingFocus()?"Очікуємо завершення іншого звуку; потім читання відновиться.":gate.paused()?"Читання на паузі. Натисніть ▶ у сповіщенні або «Запустити читання».":"Повідомлення в черзі озвучення.");drain();
@@ -127,7 +177,7 @@ public class VoiceService extends Service {
             if(queue.isEmpty())return;
             Speech item=queue.removeFirst();
             if(!item.testPreview&&config.tooLong(item.text)){config.error(config.lengthSkipReason());main.post(this::drain);return;}
-            item.plan=ReaderRules.speechPlan(item.text,item.plainPreview?Collections.emptyList():ReaderRules.matched(item.text,config.words()),config.loudKeywords(),!item.plainPreview&&config.onlyKeywords(),config.normalVolume(),config.alertVolume(),config.night(),config.nightVolume(),Math.min(3000,TextToSpeech.getMaxSpeechInputLength()));
+            item.plan=ReaderRules.speechPlan(item.text,item.plainPreview?Collections.emptyList():ReaderRules.matched(item.text,config.words()),config.loudKeywords(),!item.testPreview&&!item.plainPreview&&config.onlyKeywords(),config.normalVolume(),config.alertVolume(),config.night(),config.nightVolume(),Math.min(3000,TextToSpeech.getMaxSpeechInputLength()));
             if(item.plan.isEmpty()){config.error("Збігів ключових фраз немає: повідомлення без звуку.");main.post(this::drain);return;}
             item.rate=config.rate()*(config.night()?0.88f:1);item.pitch=config.pitch();currentSpeech=item;currentTitle=item.title;
         }
@@ -154,8 +204,9 @@ public class VoiceService extends Service {
             currentId=UUID.randomUUID().toString();audioFile=File.createTempFile("voice-reader-",".wav",getCacheDir());synthesizing=true;holdCpu();
             tts.setSpeechRate(currentSpeech.rate);tts.setPitch(currentSpeech.pitch);
             int accepted=tts.synthesizeToFile(currentSpeech.plan.get(currentSpeech.segment).text,new Bundle(),audioFile,currentId);
+            main.removeCallbacks(watchdog);main.postDelayed(watchdog,90000);
             if(accepted==TextToSpeech.ERROR)failCurrent("Не вдалося підготувати голос. Перевірте український синтезатор мовлення.");
-        }catch(IOException|IllegalStateException e){failCurrent("Не вдалося підготувати тимчасовий звук.");}
+        }catch(IOException|RuntimeException e){failCurrent("Не вдалося підготувати тимчасовий звук.");}
     }
     protected MediaPlayer createPlayer(){return new MediaPlayer();}
     private void prepareAudio(String id){
@@ -207,9 +258,9 @@ public class VoiceService extends Service {
         PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
         PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,VoiceService.class).setAction(STOP),PendingIntent.FLAG_IMMUTABLE);
         PendingIntent pause=PendingIntent.getService(this,2,new Intent(this,VoiceService.class).setAction(PAUSE),PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder builder=new Notification.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentTitle("Voice Reader").setContentText(gate.waitingFocus()?"Очікуємо звільнення звуку • продовжимо автоматично":gate.paused()?"Читання призупинено":speaking?currentTitle:"Читання ввімкнено • екран можна вимкнути").setContentIntent(open).setOngoing(true).setVisibility(Notification.VISIBILITY_PRIVATE).addAction(new Notification.Action.Builder(null,gate.paused()&&!gate.waitingFocus()?"Продовжити":"Пауза",pause).build()).addAction(new Notification.Action.Builder(null,"Зупинити",stop).build());
+        Notification.Builder builder=new Notification.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentTitle("Voice Reader").setContentText(gate.waitingFocus()?"Очікуємо звільнення звуку • продовжимо автоматично":gate.paused()?"Читання призупинено":speaking?currentTitle:"Читання ввімкнено • екран можна вимкнути").setContentIntent(open).setOngoing(true).setVisibility(Notification.VISIBILITY_PRIVATE).addAction(new Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this,gate.paused()&&!gate.waitingFocus()?android.R.drawable.ic_media_play:android.R.drawable.ic_media_pause),gate.paused()&&!gate.waitingFocus()?"Продовжити":"Пауза",pause).build()).addAction(new Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this,android.R.drawable.ic_menu_close_clear_cancel),"Зупинити",stop).build());
         if(session!=null)builder.setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()).setShowActionsInCompactView(0,1));return builder.build();
     }
-    @Override public void onDestroy(){destroyed=true;running=false;if(new Config(this).enabled())recordServiceEvent("Службу завершено без натискання «Зупинити». Очікуємо відновлення Android.");main.removeCallbacksAndMessages(null);currentId="";if(tts!=null){tts.stop();tts.shutdown();}releasePlayer();deleteAudioFile();releaseCpu();abandonFocus();if(session!=null){session.setActive(false);session.release();}stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();}
+    @Override public void onDestroy(){destroyed=true;if(active==this)active=null;running=false;if(new Config(this).enabled())recordServiceEvent("Службу завершено без натискання «Зупинити». Очікуємо відновлення Android.");main.removeCallbacksAndMessages(null);currentId="";if(tts!=null){tts.stop();tts.shutdown();}releasePlayer();deleteAudioFile();releaseCpu();abandonFocus();if(session!=null){session.setActive(false);session.release();}stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();}
     @Override public IBinder onBind(Intent intent){return null;}
 }

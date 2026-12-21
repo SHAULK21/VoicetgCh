@@ -50,4 +50,9 @@ public class VoiceServiceLifecycleTest {
         new ua.voicereader.Config(service).prefs.edit().putInt("max_message_length",100).putString("words","ф".repeat(120)).commit();
         service.onStartCommand(new Intent().setAction(VoiceService.TEST),0,2);service.onStartCommand(new Intent().setAction(VoiceService.TEST_NORMAL),0,3);assertEquals(2,queued().size());
     }
+    @Test public void previewWorksWithOnlyKeywordsAndEmptyKeywordList(){
+        new ua.voicereader.Config(service).prefs.edit().putString("words","").putBoolean("only_keywords",true).commit();
+        service.onStartCommand(new Intent().setAction(VoiceService.TEST),0,2);
+        assertEquals(1,queued().size());
+    }
 }

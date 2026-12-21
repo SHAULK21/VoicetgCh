@@ -62,4 +62,15 @@ public class ReaderNotificationsRepeatTest {
         org.robolectric.util.ReflectionHelpers.callInstanceMethod(reader,"process",org.robolectric.util.ReflectionHelpers.ClassParameter.from(StatusBarNotification.class,wrapped(plain("Стара новина",100),1000)),org.robolectric.util.ReflectionHelpers.ClassParameter.from(boolean.class,true));
         post(plain("Стара новина",200),2000);assertNull(nextSpeech());post(plain("Нова новина",300),3000);assertSpeech("Нова новина");
     }
+    @Test public void enabledReaderAttemptsForegroundRecoveryWhenServiceIsGone(){
+        VoiceService.running=false;
+        post(plain("Нова новина",1000),1000);
+        assertSpeech("Нова новина");
+    }
+    @Test public void disabledReaderDoesNotRecoverFromIncomingNotification(){
+        VoiceService.running=false;
+        new ua.voicereader.Config(reader).prefs.edit().putBoolean("enabled",false).commit();
+        post(plain("Нова новина",1000),1000);
+        assertNull(nextSpeech());
+    }
 }

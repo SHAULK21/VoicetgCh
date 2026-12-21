@@ -59,7 +59,7 @@ public final class ReaderNotifications extends NotificationListenerService {
             if(notifications!=null)for(StatusBarNotification sbn:notifications)if(isTelegram(sbn.getPackageName()))process(sbn,true);
         }catch(SecurityException|IllegalStateException e){new Config(this).prefs.edit().putString("notification_status","Не вдалося перевірити доступ. Перепідключіть сповіщення.").apply();}
     }
-    @Override public void onNotificationPosted(StatusBarNotification sbn){if(isTelegram(sbn.getPackageName()))process(sbn,false);}
+    @Override public void onNotificationPosted(StatusBarNotification sbn){if(isTelegram(sbn.getPackageName()))try{process(sbn,false);}catch(BadParcelableException|ClassCastException failure){diagnostic(new Config(this),"Не вдалося прочитати формат сповіщення Telegram.");}}
     @Override public void onNotificationRemoved(StatusBarNotification sbn){if(isTelegram(sbn.getPackageName()))history.forget(sbn.getPackageName()+"|"+sbn.getKey());}
     private void process(StatusBarNotification sbn,boolean baseline){
         Config config=new Config(this);Notification n=sbn.getNotification();Bundle extras=n.extras;
@@ -72,7 +72,7 @@ public final class ReaderNotifications extends NotificationListenerService {
         if(!baseline)config.prefs.edit().putString("last_title",title).putString("last_raw_title",raw).putLong("last_notification_at",System.currentTimeMillis()).apply();
         if(!baseline&&!config.enabled()){diagnostic(config,"Читання вимкнено. Натисніть «Запустити читання».");return;}
         if(!baseline&&!ReaderRules.accepts(title,config.titles())){diagnostic(config,"Назва не збігається зі списком каналів. Додайте фактичний заголовок кнопкою нижче.");return;}
-        if(!baseline&&!VoiceService.running){diagnostic(config,"Службу зупинено системою. Запустіть читання знову.");return;}
+        
         List<Incoming> incoming=messages(extras),messages=new ArrayList<>();
         for(Incoming message:incoming)if(!message.text.trim().isEmpty())messages.add(message);
         boolean structured=!messages.isEmpty();String fallbackDiscriminator="";
@@ -112,8 +112,7 @@ public final class ReaderNotifications extends NotificationListenerService {
     private static List<Incoming> messages(Bundle extras){
         List<Incoming> result=new ArrayList<>();Parcelable[] bundles=extras.getParcelableArray(Notification.EXTRA_MESSAGES);
         if(bundles==null)return result;
-        if(Build.VERSION.SDK_INT>=30){for(Notification.MessagingStyle.Message message:Notification.MessagingStyle.Message.getMessagesFromBundleArray(bundles))result.add(new Incoming(string(message.getText()),message.getTimestamp()));}
-        else for(Parcelable item:bundles)if(item instanceof Bundle){Bundle message=(Bundle)item;result.add(new Incoming(string(message.getCharSequence("text")),message.getLong("time",0)));}
+        for(Parcelable item:bundles)if(item instanceof Bundle){Bundle message=(Bundle)item;result.add(new Incoming(string(message.getCharSequence("text")),message.getLong("time",0)));}
         return result;
     }
     private boolean emit(StatusBarNotification sbn,String title,String text,long time,String discriminator,Config config,boolean baseline,boolean structured){
@@ -126,7 +125,12 @@ public final class ReaderNotifications extends NotificationListenerService {
         if(config.tooLong(text)){diagnostic(config,config.lengthSkipReason());return true;}
         if(config.onlyKeywords()&&ReaderRules.matched(text,config.words()).isEmpty()){diagnostic(config,"Збігів ключових фраз немає: повідомлення без звуку.");return true;}
         try {
-            startService(new Intent(this,VoiceService.class).setAction(VoiceService.SPEAK).putExtra("title",title).putExtra("text",text).putExtra("delivery_id",hash));
+            Intent delivery=new Intent(this,VoiceService.class).setAction(VoiceService.SPEAK).putExtra("title",title).putExtra("text",text).putExtra("delivery_id",hash);
+            // Avoid background start restrictions when the foreground reader already exists.
+            if(!VoiceService.deliver(delivery)){
+                if(VoiceService.running)startService(delivery);
+                else startForegroundService(delivery);
+            }
             history.delivered(sbn.getPackageName(),title,text,scope,time,structured,received);
             diagnostic(config,config.onlyKeywords()?"На озвучення передано тільки знайдені ключові фрази.":"Текст передано на озвучення.");return true;
         }catch(IllegalStateException|SecurityException e){history.retry(hash);diagnostic(config,"Android заблокував передачу тексту службі. Відкрийте застосунок і запустіть читання знову.");return false;}
